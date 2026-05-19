@@ -19,6 +19,7 @@ import org.thoughtcrime.securesms.recipients.Recipient
 /**
  * Process messages that did not decrypt/validate successfully.
  */
+@Deprecated("In favor of PushProcessMessageErrorV3Job, that doesn't use MessageState")
 class PushProcessMessageErrorJob private constructor(
   parameters: Parameters,
   private val messageState: MessageState,

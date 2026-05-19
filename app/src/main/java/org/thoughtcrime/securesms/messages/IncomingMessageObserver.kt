@@ -13,6 +13,7 @@ import io.reactivex.rxjava3.schedulers.Schedulers
 import org.signal.core.models.ServiceId
 import org.signal.core.util.concurrent.SignalExecutors
 import org.signal.core.util.logging.Log
+import org.signal.core.util.orNull
 import org.signal.storageservice.storage.protos.groups.local.DecryptedGroup
 import org.thoughtcrime.securesms.R
 import org.thoughtcrime.securesms.crypto.ReentrantSessionLock
@@ -22,7 +23,6 @@ import org.thoughtcrime.securesms.groups.GroupsV2ProcessingLock
 import org.thoughtcrime.securesms.groups.v2.processing.GroupsV2StateProcessor
 import org.thoughtcrime.securesms.jobmanager.Job
 import org.thoughtcrime.securesms.jobmanager.impl.BackoffUtil
-import org.thoughtcrime.securesms.jobmanager.impl.NetworkConstraint
 import org.thoughtcrime.securesms.jobs.ForegroundServiceUtil
 import org.thoughtcrime.securesms.jobs.ForegroundServiceUtil.startWhenCapable
 import org.thoughtcrime.securesms.jobs.PushProcessMessageErrorJob
@@ -33,8 +33,11 @@ import org.thoughtcrime.securesms.keyvalue.SignalStore
 import org.thoughtcrime.securesms.keyvalue.isDecisionPending
 import org.thoughtcrime.securesms.messages.MessageDecryptor.FollowUpOperation
 import org.thoughtcrime.securesms.messages.protocol.BufferedProtocolStore
+import org.thoughtcrime.securesms.net.ConnectivityState
+import org.thoughtcrime.securesms.net.InternetConnectivityMonitor
+import org.thoughtcrime.securesms.net.configureProxy
+import org.thoughtcrime.securesms.net.resolveProxyConfig
 import org.thoughtcrime.securesms.notifications.NotificationChannels
-import org.thoughtcrime.securesms.push.SignalServiceNetworkAccess.Companion.toApplicableSystemHttpProxy
 import org.thoughtcrime.securesms.recipients.RecipientId
 import org.thoughtcrime.securesms.util.AlarmSleepTimer
 import org.thoughtcrime.securesms.util.AppForegroundObserver
@@ -49,15 +52,13 @@ import org.whispersystems.signalservice.api.util.UptimeSleepTimer
 import org.whispersystems.signalservice.api.websocket.SignalWebSocket
 import org.whispersystems.signalservice.api.websocket.WebSocketConnectionState
 import org.whispersystems.signalservice.api.websocket.WebSocketUnavailableException
-import org.whispersystems.signalservice.internal.configuration.HttpProxy
+import org.whispersystems.signalservice.internal.configuration.SignalProxy
 import org.whispersystems.signalservice.internal.push.Envelope
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 import kotlin.math.round
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -93,44 +94,57 @@ class IncomingMessageObserver(
 
     private val censored: Boolean
       get() = AppDependencies.signalServiceNetworkAccess.isCensored()
+
+    private val signalProxy: SignalProxy?
+      get() = AppDependencies.signalServiceNetworkAccess.getConfiguration().signalProxy.orNull()
   }
 
   private val decryptionDrainedListeners: MutableList<Runnable> = CopyOnWriteArrayList()
 
-  private val lock: ReentrantLock = ReentrantLock()
   private val connectionNecessarySemaphore = Semaphore(0)
-  private var previousSystemHttpProxy: HttpProxy? = null
-  private val networkConnectionListener = NetworkConnectionListener(
+
+  /** Tracks Internet connection as reported by [InternetConnectivityMonitor]. */
+  @Volatile
+  private var internetConnection: ConnectivityState = ConnectivityState.OFFLINE
+
+  private val internetConnectivityMonitor = InternetConnectivityMonitor(
     context = context,
-    onNetworkLost = { isNetworkUnavailable ->
-      lock.withLock {
+    onConnectivityUpdated = { state ->
+      internetConnection = state
+      if (state.isOnline) {
         AppDependencies.libsignalNetwork.onNetworkChange()
-        if (isNetworkUnavailable()) {
-          Log.w(TAG, "Lost network connection. Resetting the drained state.")
-          decryptionDrained = false
-          authWebSocket.disconnect()
-          // TODO [no-more-rest] Move the connection listener to a neutral location so this isn't passed in
-          unauthWebSocket.disconnect()
-        }
-        connectionNecessarySemaphore.release()
+      } else {
+        Log.w(TAG, "Lost network connection. Resetting the drained state.")
+        decryptionDrained = false
+        authWebSocket.disconnect()
+        // TODO [no-more-rest] Move the connection listener to a neutral location so this isn't passed in
+        unauthWebSocket.disconnect()
       }
+      notifyConnectionConditionsChanged()
     },
-    onProxySettingsChanged = { proxyInfo ->
-      val systemHttpProxy = proxyInfo.toApplicableSystemHttpProxy()
-      if (systemHttpProxy?.host != previousSystemHttpProxy?.host || systemHttpProxy?.port != previousSystemHttpProxy?.port) {
-        val networkReset = AppDependencies.onSystemHttpProxyChange(systemHttpProxy)
-        if (networkReset) {
-          Log.i(TAG, "System proxy configuration changed, network reset.")
-        }
+    onProxyChanged = {
+      val proxyConfig = resolveProxyConfig(signalProxy)
+      val proxyChanged = AppDependencies.networkProxyState.update(proxyConfig)
+      if (proxyChanged) {
+        AppDependencies.libsignalNetwork.configureProxy(proxyConfig)
+        Log.i(TAG, "Proxy config changed, disconnecting websocket...")
+        decryptionDrained = false
+        authWebSocket.disconnect()
+        unauthWebSocket.disconnect()
       }
-      previousSystemHttpProxy = systemHttpProxy
     }
   )
 
   private val messageContentProcessor = MessageContentProcessor.create(context)
 
-  private var appVisible = false
-  private var lastInteractionTime: Long = System.currentTimeMillis()
+  private data class AppState(
+    val isForeground: Boolean,
+    val lastInteractionTime: Long
+  )
+
+  @Volatile
+  private var appState = AppState(false, System.currentTimeMillis())
+
   private var webSocketStateDisposable = Disposable.disposed()
 
   @Volatile
@@ -164,38 +178,32 @@ class IncomingMessageObserver(
 
     AppForegroundObserver.addListener(object : AppForegroundObserver.Listener {
       override fun onForeground() {
-        SignalExecutors.BOUNDED.execute { onAppForegrounded() }
+        onAppForegrounded()
       }
 
       override fun onBackground() {
-        SignalExecutors.BOUNDED.execute { onAppBackgrounded() }
+        onAppBackgrounded()
       }
     })
 
-    networkConnectionListener.register()
+    internetConnectivityMonitor.register()
 
     webSocketStateDisposable = authWebSocket
       .state
       .observeOn(Schedulers.computation())
       .subscribeBy {
         if (it == WebSocketConnectionState.CONNECTED) {
-          lock.withLock {
-            connectionNecessarySemaphore.release()
-          }
+          notifyConnectionConditionsChanged()
         }
       }
 
     authWebSocket.addKeepAliveChangeListener {
-      SignalExecutors.BOUNDED.execute {
-        lock.withLock {
-          connectionNecessarySemaphore.release()
-        }
-      }
+      notifyConnectionConditionsChanged()
     }
   }
 
   fun notifyRegistrationStateChanged() {
-    connectionNecessarySemaphore.release()
+    notifyConnectionConditionsChanged()
   }
 
   fun notifyRestoreDecisionMade() {
@@ -215,72 +223,68 @@ class IncomingMessageObserver(
   }
 
   private fun onAppForegrounded() {
-    lock.withLock {
-      appVisible = true
-      BackgroundService.start(context)
-      connectionNecessarySemaphore.release()
-    }
+    appState = appState.copy(isForeground = true)
+    BackgroundService.start(context)
+    notifyConnectionConditionsChanged()
   }
 
   private fun onAppBackgrounded() {
-    lock.withLock {
-      appVisible = false
-      lastInteractionTime = System.currentTimeMillis()
-      connectionNecessarySemaphore.release()
-    }
+    appState = appState.copy(isForeground = false, lastInteractionTime = System.currentTimeMillis())
+    notifyConnectionConditionsChanged()
   }
 
   private fun isConnectionNecessary(): Boolean {
-    val timeIdle: Long
-    val appVisibleSnapshot: Boolean
-
-    lock.withLock {
-      appVisibleSnapshot = appVisible
-      timeIdle = if (appVisibleSnapshot) 0 else System.currentTimeMillis() - lastInteractionTime
-    }
+    val appStateSnapshot = appState
+    val isForeground = appStateSnapshot.isForeground
+    val lastInteractionTime = appStateSnapshot.lastInteractionTime
+    val timeIdle = if (isForeground) 0 else System.currentTimeMillis() - lastInteractionTime
 
     val registered = SignalStore.account.isRegistered
     val unauthorizedReceived = TextSecurePreferences.isUnauthorizedReceived(context)
     val fcmEnabled = SignalStore.account.fcmEnabled
-    val hasNetwork = NetworkConstraint.isMet(context)
+    val hasNetwork = internetConnection.isOnline
     val hasProxy = SignalStore.proxy.isProxyEnabled
     val forceWebsocket = SignalStore.internal.isWebsocketModeForced
     val websocketAlreadyOpen = isConnectionAvailable()
 
-    val lastInteractionString = if (appVisibleSnapshot) "N/A" else timeIdle.toString() + " ms (" + (if (timeIdle < maxBackgroundTime) "within limit" else "over limit") + ")"
+    val lastInteractionString = if (isForeground) "N/A" else timeIdle.toString() + " ms (" + (if (timeIdle < maxBackgroundTime) "within limit" else "over limit") + ")"
     val conclusion = registered &&
       !unauthorizedReceived &&
-      (appVisibleSnapshot || timeIdle < maxBackgroundTime || !fcmEnabled) &&
+      (isForeground || timeIdle < maxBackgroundTime || !fcmEnabled) &&
       hasNetwork
 
     val needsConnectionString = if (conclusion) "Needs Connection" else "Does Not Need Connection"
 
-    Log.d(TAG, "[$needsConnectionString] Network: $hasNetwork, Foreground: $appVisibleSnapshot, Time Since Last Interaction: $lastInteractionString, FCM: $fcmEnabled, WS Open or Keep-alives: $websocketAlreadyOpen, Registered: $registered, Unauthorized: $unauthorizedReceived, Proxy: $hasProxy, Force websocket: $forceWebsocket")
+    Log.d(TAG, "[$needsConnectionString] Network: $hasNetwork, Foreground: $isForeground, Time Since Last Interaction: $lastInteractionString, FCM: $fcmEnabled, WS Open or Keep-alives: $websocketAlreadyOpen, Registered: $registered, Unauthorized: $unauthorizedReceived, Proxy: $hasProxy, Force websocket: $forceWebsocket")
     return conclusion
   }
 
   private fun isConnectionAvailable(): Boolean {
-    return SignalStore.account.isRegistered && (authWebSocket.stateSnapshot == WebSocketConnectionState.CONNECTED || (authWebSocket.shouldSendKeepAlives() && NetworkConstraint.isMet(context)))
+    val hasNetwork = internetConnection.isOnline
+    return SignalStore.account.isRegistered && (authWebSocket.stateSnapshot == WebSocketConnectionState.CONNECTED || (authWebSocket.shouldSendKeepAlives() && hasNetwork))
   }
 
   private fun waitForConnectionNecessary() {
-    try {
-      connectionNecessarySemaphore.drainPermits()
-      while (!isConnectionNecessary() && !isConnectionAvailable()) {
-        val numberDrained = connectionNecessarySemaphore.drainPermits()
-        if (numberDrained == 0) {
-          connectionNecessarySemaphore.acquire()
-        }
+    while (!isConnectionNecessary() && !isConnectionAvailable()) {
+      val numberDrained = connectionNecessarySemaphore.drainPermits()
+      if (numberDrained == 0) {
+        connectionNecessarySemaphore.acquireUninterruptibly()
       }
-    } catch (e: InterruptedException) {
-      throw AssertionError(e)
     }
+  }
+
+  /**
+   * Signals that a condition affecting the connection decision may have changed.
+   */
+  private fun notifyConnectionConditionsChanged() {
+    connectionNecessarySemaphore.drainPermits()
+    connectionNecessarySemaphore.release()
   }
 
   fun terminate() {
     Log.w(TAG, "Termination! ${this.hashCode()}", Throwable())
     INSTANCE_COUNT.decrementAndGet()
-    networkConnectionListener.unregister()
+    internetConnectivityMonitor.unregister()
     webSocketStateDisposable.dispose()
     terminated = true
     authWebSocket.disconnect()
@@ -501,7 +505,7 @@ class IncomingMessageObserver(
             }
           }
 
-          if (!appVisible) {
+          if (!appState.isForeground) {
             BackgroundService.stop(context)
           }
         } catch (e: Throwable) {
